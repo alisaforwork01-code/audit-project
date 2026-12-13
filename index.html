@@ -142,6 +142,7 @@ table.ps tr.hd td{font-weight:bold;border-bottom:1px solid #000}
 <section class="tab" id="t-samp"></section>
 <section class="tab" id="t-fs"></section>
 <section class="tab" id="t-notes"></section>
+<section class="tab" id="t-log"></section>
 </main>
 <div id="printArea"></div>
 <datalist id="accList"></datalist>
@@ -487,6 +488,7 @@ function validateWork(o){const e=[];const isO=x=>x&&typeof x==='object'&&!Array.
   if(a.lines.some(l=>typeof l.dr!=='number'||typeof l.cr!=='number'))e.push(`adj ${a.no}: จำนวนเงินไม่ใช่ตัวเลข`);
   if(a.status!=='draft'&&Math.abs(r2(a.lines.reduce((t,l)=>t+l.dr-l.cr,0)))>=0.005)e.push(`adj ${a.no}: เดบิตไม่เท่าเครดิต`);});
  if(o.plan!==undefined){if(!isO(o.plan))e.push('plan (วางแผน) ไม่ถูกต้อง');else for(const k of['sig','irReason','romm'])if(o.plan[k]!==undefined&&!isO(o.plan[k]))e.push(`plan.${k} ไม่ถูกต้อง`);}
+ if(o.log!==undefined&&(!Array.isArray(o.log)||o.log.some(x=>!isO(x)||typeof x.hash!=='string')))e.push('log (Audit log) ไม่ถูกต้อง');
  if(o.samp!==undefined){if(!isO(o.samp))e.push('samp (Sampling) ไม่ถูกต้อง');else{if(o.samp.items!==undefined&&!isO(o.samp.items))e.push('samp.items ไม่ถูกต้อง');
   if(o.samp.gl!=null&&(!isO(o.samp.gl)||!Array.isArray(o.samp.gl.rows)||o.samp.gl.rows.some(r=>!Array.isArray(r)||r.length<6||typeof r[5]!=='number')))e.push('samp.gl ไม่ถูกต้อง');}}
  return e;}
@@ -499,7 +501,7 @@ function openWork(text){let o;try{o=JSON.parse(text);}catch(x){alert('อ่า�
 /* ---------- UI helpers ---------- */
 function itemSelect(val,attrs,blankLabel){let h=`<select ${attrs}><option value="">${esc(blankLabel||'— เลือกรายการในงบ —')}</option>`;
  for(const s of Object.keys(SECN)){h+=`<optgroup label="${esc(SECN[s])}">`+itemsOf(s).map(n=>`<option${n===val?' selected':''}>${esc(n)}</option>`).join('')+'</optgroup>';}return h+'</select>';}
-const TABS=[['info','ข้อมูลกิจการ'],['import','นำเข้า TB'],['map','จับคู่รายการ'],['tb','TB'],['plan','วางแผน'],['adj','ADJ'],['lead','Leadsheet'],['samp','Sampling'],['fs','งบการเงิน'],['notes','หมายเหตุ']];
+const TABS=[['info','ข้อมูลกิจการ'],['import','นำเข้า TB'],['map','จับคู่รายการ'],['tb','TB'],['plan','วางแผน'],['adj','ADJ'],['lead','Leadsheet'],['samp','Sampling'],['fs','งบการเงิน'],['notes','หมายเหตุ'],['log','Audit log']];
 function renderTabs(){const iss=issues();$('#tabs').innerHTML=TABS.map(([k,t])=>{let b='';
  if(k==='map'&&S.tb.cur.length)b=iss.unmapped?`<span class="badge">${iss.unmapped}</span>`:'<span class="badge ok">✓</span>';
  if(k==='tb'&&S.tb.cur.length)b=iss.tb?`<span class="badge">!</span>`:'<span class="badge ok">✓</span>';
@@ -514,7 +516,7 @@ function issues(){if(!C)return{};const unm=new Set([...C.unmapped.cur,...C.unmap
  return{unmapped:unm,tb:tbBad,drafts:S.adj.filter(e=>e.status==='draft').length,bs,pend:S.tb.cur.length?notesPendCount():0};}
 function show(k){tab=k;window.scrollTo(0,0);renderAll();}
 function renderAll(){if(!C)C=compute();renderTabs();document.querySelectorAll('section.tab').forEach(s=>s.classList.toggle('on',s.id==='t-'+tab));
- ({info:renderInfo,import:renderImport,map:renderMap,tb:renderTB,adj:renderAdj,lead:renderLead,fs:renderFS,notes:renderNotes,plan:()=>renderPlan(),samp:()=>renderSamp()})[tab]();
+ ({info:renderInfo,import:renderImport,map:renderMap,tb:renderTB,adj:renderAdj,lead:renderLead,fs:renderFS,notes:renderNotes,plan:()=>renderPlan(),samp:()=>renderSamp(),log:()=>renderLog()})[tab]();
  $('#accList').innerHTML=Object.values(C.acc).sort((a,b)=>a.code<b.code?-1:1).map(a=>`<option value="${esc(a.code+' '+a.name)}">`).join('');}
 
 /* ---------- tab: info ---------- */
@@ -1225,6 +1227,133 @@ setInterval(()=>{
  asPaint();},1000);
 AS.sRef=S;AS.lastText=asText();asPaint();
 Object.assign(window.App,{AS,asWrite,asPick});
+</script>
+<script>
+'use strict';
+/* =========================================================
+   Audit log — บันทึกทุกการเปลี่ยนแปลงของงาน (ค่าก่อน → หลัง) พร้อมเวลา ผู้ทำ และ hash ต่อเนื่อง (SHA-256)
+   เก็บใน S.log ของไฟล์งาน .json เดิม · ตรวจจับการเปลี่ยนแปลงทุก 1 วินาที รวมการแก้ต่อเนื่องเป็นรายการเดียว (หยุดแก้ 1.5 วินาที)
+   hash ต่อเนื่องใช้ตรวจว่ารายการใน log ถูกแก้/ลบภายหลังหรือไม่ (ป้องกันการแก้แบบทั่วไป ไม่ใช่ลายมือชื่ออิเล็กทรอนิกส์)
+   ========================================================= */
+function sha256(str){const K=[0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
+ const b=new TextEncoder().encode(str),l=b.length,n=((l+9+63)>>6)<<6,m=new Uint8Array(n);m.set(b);m[l]=0x80;const dv=new DataView(m.buffer);dv.setUint32(n-4,(l*8)>>>0);dv.setUint32(n-8,Math.floor(l/0x20000000));
+ let H=[0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];const w=new Uint32Array(64),r=(x,k)=>(x>>>k)|(x<<(32-k));
+ for(let o=0;o<n;o+=64){for(let i=0;i<16;i++)w[i]=dv.getUint32(o+i*4);
+  for(let i=16;i<64;i++){const s0=r(w[i-15],7)^r(w[i-15],18)^(w[i-15]>>>3),s1=r(w[i-2],17)^r(w[i-2],19)^(w[i-2]>>>10);w[i]=(w[i-16]+s0+w[i-7]+s1)>>>0;}
+  let [a,bb,c,d,e,f,g,h]=H;
+  for(let i=0;i<64;i++){const t1=(h+(r(e,6)^r(e,11)^r(e,25))+((e&f)^(~e&g))+K[i]+w[i])>>>0,t2=((r(a,2)^r(a,13)^r(a,22))+((a&bb)^(a&c)^(bb&c)))>>>0;h=g;g=f;f=e;e=(d+t1)>>>0;d=c;c=bb;bb=a;a=(t1+t2)>>>0;}
+  H=[H[0]+a,H[1]+bb,H[2]+c,H[3]+d,H[4]+e,H[5]+f,H[6]+g,H[7]+h].map(x=>x>>>0);}
+ return H.map(x=>x.toString(16).padStart(8,'0')).join('');}
+const LG={user:'',obj:null,text:null,changedAt:0,pend:false,sRef:null,filter:{sec:'',user:'',q:''}};
+const LG_SEC={entity:'ข้อมูลกิจการ',years:'ปีบัญชี',settings:'ตั้งค่า',tb:'TB',map:'จับคู่รายการ',mapPrev:'จับคู่รายการ (ปีก่อน)',adj:'ADJ',status:'Leadsheet',noteText:'หมายเหตุ',noteOn:'หมายเหตุ',plan:'วางแผน',samp:'Sampling',app:'ไฟล์งาน',version:'ไฟล์งาน',savedAt:'ไฟล์งาน',work:'ไฟล์งาน',user:'ผู้ใช้'};
+const LG_LBL={'entity.name':'ชื่อบริษัท','entity.yearEnd':'วันสิ้นรอบบัญชี','entity.address':'ที่อยู่','entity.business':'ประเภทธุรกิจ','years.cur':'ปีปัจจุบัน','years.prev':'ปีเปรียบเทียบ','settings.lossTo':'ผลต่างหักกลบสุทธิขาดทุนแสดงใน',
+ 'plan.bench':'Benchmark','plan.pct':'% OM','plan.pmPct':'% PM','plan.cttPct':'% CTT','plan.reason':'เหตุผลที่เลือก Benchmark','plan.saved':'บันทึก Materiality','samp.cur':'รายการที่เลือกใน Sampling'};
+const lgBody=()=>{const o={};for(const k in S)if(k!=='log')o[k]=S[k];return o;};
+const lgVal=v=>v===undefined||v===null?'':typeof v==='string'?v:JSON.stringify(v);
+function lgFlat(a,b,p,out){if(JSON.stringify(a)===JSON.stringify(b))return;
+ const isO=x=>x&&typeof x==='object'&&!Array.isArray(x);
+ if(isO(a)&&isO(b)){for(const k of new Set([...Object.keys(a),...Object.keys(b)]))lgFlat(a[k],b[k],p?p+'.'+k:k,out);return;}
+ if(isO(a)&&b===undefined){for(const k of Object.keys(a))lgFlat(a[k],undefined,p+'.'+k,out);return;}
+ if(a===undefined&&isO(b)){for(const k of Object.keys(b))lgFlat(undefined,b[k],p+'.'+k,out);return;}
+ out.push({p,b:lgVal(a),a:lgVal(b)});}
+const lgAmt=x=>fmt(+x||0);
+/* ค่าเริ่มต้นที่แอปสร้างเองเมื่อเปิดแท็บ (ไม่ใช่การแก้ของผู้ใช้) ไม่บันทึกลง log */
+const lgReal=c=>!(c.b===''&&(c.a===''||c.a==='{}'||c.a==='[]'||(c.p==='plan.pmPct'&&c.a==='75')||(c.p==='plan.cttPct'&&c.a==='5')));
+function lgAdjTxt(e){if(!e)return '';return `${e.no} [${e.type} ${e.year==='cur'?'ปีปัจจุบัน':'ปีก่อน'}${e.status==='draft'?' · ร่าง':''}] ${e.desc||''} | `+(e.lines||[]).map(l=>`${l.code||l.item||'?'} Dr ${lgAmt(l.dr)} Cr ${lgAmt(l.cr)}`).join(' ; ');}
+function lgDiff(A,B){const E=[];
+ for(const k of new Set([...Object.keys(A),...Object.keys(B)])){const a=A[k],b=B[k];if(JSON.stringify(a)===JSON.stringify(b))continue;const sec=LG_SEC[k]||k;const ch=[];let sum='';
+  if(k==='tb'){for(const y of Y){const ma={},mb={};((a||{})[y]||[]).forEach(r=>ma[r.code]=r);((b||{})[y]||[]).forEach(r=>mb[r.code]=r);let add=0,del=0,mod=0;
+    for(const c of new Set([...Object.keys(ma),...Object.keys(mb)])){const x=ma[c],z=mb[c];const tx=r=>r?`${r.name} : ${lgAmt(r.bal)}`:'';
+     if(JSON.stringify(x)===JSON.stringify(z))continue;if(!x)add++;else if(!z)del++;else mod++;ch.push({p:`tb.${y}.${c}`,b:tx(x),a:tx(z)});}
+    if(add||del||mod)sum+=`${sum?' · ':''}TB ${y==='cur'?'ปีปัจจุบัน':'ปีก่อน'}: ${!Object.keys(ma).length?`นำเข้า ${Object.keys(mb).length} บัญชี`:`เพิ่ม ${add} ลบ ${del} แก้ ${mod} บัญชี`}`;}}
+  else if(k==='adj'){const ma={},mb={};(a||[]).forEach(e=>ma[e.id]=e);(b||[]).forEach(e=>mb[e.id]=e);const parts=[];
+   for(const id of new Set([...Object.keys(ma),...Object.keys(mb)])){const x=ma[id],z=mb[id];if(JSON.stringify(x)===JSON.stringify(z))continue;
+    const act=!x?'เพิ่ม':!z?'ลบ':(x.status==='draft'&&z.status!=='draft'?'รับร่าง':'แก้');parts.push(`${act} ${(z||x).no}`);ch.push({p:`adj.${(z||x).no}`,b:lgAdjTxt(x),a:lgAdjTxt(z)});}
+   sum=`ADJ: ${parts.join(', ')}`;}
+  else if(k==='samp'){const ga=a&&a.gl,gb=b&&b.gl;
+   if(JSON.stringify(ga||null)!==JSON.stringify(gb||null)){const t=g=>g?`${g.file} › ${g.sheet} (${g.rows.length} แถว)`:'';ch.push({p:'samp.gl',b:t(ga),a:t(gb)});sum='นำเข้า GL '+t(gb);}
+   const ia=(a&&a.items)||{},ib=(b&&b.items)||{};
+   for(const it of new Set([...Object.keys(ia),...Object.keys(ib)])){const x=ia[it]||{},z=ib[it]||{};
+    if(JSON.stringify(x.sample||null)!==JSON.stringify(z.sample||null)){const t=s=>s?`${s.method}${s.method==='MUS'?' '+s.conf+'%':''} seed "${s.seed||''}" TM ${lgAmt(s.tm)} → ${s.rows.length} รายการ`:'';ch.push({p:`samp.${it}.sample`,b:t(x.sample),a:t(z.sample)});sum+=`${sum?' · ':''}สุ่มตัวอย่าง ${it}`;}
+    const xo={...x},zo={...z};delete xo.sample;delete zo.sample;const c2=[];lgFlat(xo,zo,'samp.'+it,c2);c2.splice(0,c2.length,...c2.filter(lgReal));
+    c2.forEach(c=>{const m=/\.audited\.(\d+)$/.exec(c.p);if(m&&b&&b.gl&&b.gl.rows[+m[1]]){const r=b.gl.rows[+m[1]];c.p=`samp.${it}.ยอดที่ตรวจได้ ${r[1]} (${r[2]})`;}});ch.push(...c2);
+    if(c2.length)sum+=`${sum?' · ':''}${!ia[it]?`เริ่ม Sampling ${it} (ค่าเริ่มจากแท็บวางแผน)`:`${it}: แก้ ${c2.length} ค่า`}`;}
+   if(!sum)sum='Sampling: '+ch.map(c=>c.p.replace(/^samp\./,'')).slice(0,3).join(', ');}
+  else{lgFlat(a,b,k,ch);ch.splice(0,ch.length,...ch.filter(lgReal));if(!ch.length)continue;
+   if(k==='map'||k==='mapPrev')sum=`${sec}: ${ch.length} บัญชี`+(ch.length===1?` (${ch[0].p.split('.')[1]} → ${ch[0].a||'ยกเลิก'})`:'');
+   else if(k==='status')sum='สถานะตรวจ: '+ch.map(c=>`${c.p.slice(7)} → ${c.a||'ยังไม่ตรวจ'}`).join(', ');
+   else if(k==='noteText')sum='แก้ข้อความหมายเหตุ: '+ch.map(c=>c.p.slice(9)).join(', ');
+   else if(k==='plan'&&ch.some(c=>c.p.startsWith('plan.saved')&&c.a!==''))sum='บันทึก Materiality'+(ch.some(c=>!c.p.startsWith('plan.saved'))?' และแก้ค่าวางแผน':'');
+   else sum=`${sec}: `+ch.slice(0,3).map(c=>LG_LBL[c.p]||c.p.replace(/^[^.]+\./,'')).join(', ')+(ch.length>3?` และอีก ${ch.length-3} ค่า`:'');}
+  ch.forEach(c=>{if(LG_LBL[c.p])c.p=LG_LBL[c.p];});
+  if(ch.length)E.push({sec,sum,ch});}
+ return E;}
+function lgLog(){if(!Array.isArray(S.log))S.log=[];return S.log;}
+function lgAdd(sec,sum,ch){const L=lgLog(),prev=L.length?L[L.length-1].hash:'';
+ const e={seq:L.length+1,t:new Date().toISOString(),user:LG.user||'(ไม่ระบุ)',sec,sum,ch:ch||[],prev};e.hash=sha256(prev+JSON.stringify([e.seq,e.t,e.user,e.sec,e.sum,e.ch]));L.push(e);return e;}
+function lgVerify(L){L=L||S.log||[];let prev='';for(let i=0;i<L.length;i++){const e=L[i];
+  if(e.seq!==i+1)return{ok:false,at:i+1,why:`ลำดับไม่ต่อเนื่อง (พบ #${e.seq})`};
+  if(e.prev!==prev)return{ok:false,at:e.seq,why:'ไม่ต่อกับรายการก่อนหน้า (มีรายการถูกลบหรือแทรก)'};
+  if(sha256(prev+JSON.stringify([e.seq,e.t,e.user,e.sec,e.sum,e.ch]))!==e.hash)return{ok:false,at:e.seq,why:'เนื้อหาถูกแก้หลังบันทึก'};prev=e.hash;}
+ return{ok:true,n:L.length};}
+function lgFlush(){if(LG.sRef!==S)return;const t=JSON.stringify(lgBody());if(t!==LG.text){LG.text=t;LG.pend=true;}if(!LG.pend)return;const B=JSON.parse(LG.text);const E=lgDiff(LG.obj,B);LG.obj=B;LG.pend=false;
+ E.forEach(e=>lgAdd(e.sec,e.sum,e.ch));if(E.length&&tab==='log')lgList();}
+function lgTick(){
+ if(LG.sRef!==S){const opened=LG.sRef!==null;const L=lgLog();
+  if(opened){if(L.length){const v=lgVerify(L);lgAdd('ไฟล์งาน',`เปิดไฟล์งาน (log เดิม ${L.length} รายการ · ${v.ok?'ตรวจ hash ผ่าน':'✗ ตรวจ hash ไม่ผ่านที่ #'+v.at+' '+v.why})`,[]);}
+   else if(S.tb.cur.length)lgAdd('ไฟล์งาน','เปิดไฟล์งาน (ไฟล์ไม่มี log เดิม)',[]);else lgAdd('ไฟล์งาน','เริ่มงานใหม่',[]);}
+  LG.sRef=S;LG.text=JSON.stringify(lgBody());LG.obj=JSON.parse(LG.text);LG.pend=false;if(tab==='log')renderLog();return;}
+ const t=JSON.stringify(lgBody());if(t!==LG.text){LG.text=t;LG.changedAt=Date.now();LG.pend=true;}
+ if(LG.pend&&Date.now()-LG.changedAt>=1500)lgFlush();}
+/* ผู้ใช้: ถามชื่อ/อักษรย่อก่อนแก้ทุกครั้งที่เปิดแอป */
+(function lgMount(){const st=document.createElement('style');st.textContent=`
+#lgUser{background:transparent!important;border:1px solid #9ec5e8!important;color:#fff!important;padding:2px 8px;font-size:12px}
+#lgModal{position:fixed;inset:0;background:rgba(16,24,40,.55);z-index:100;display:flex;align-items:center;justify-content:center}
+#lgModal .bx{background:#fff;border-radius:8px;padding:18px 20px;width:min(420px,92vw);box-shadow:0 8px 30px rgba(0,0,0,.3)}
+#lgModal h3{margin:0 0 8px;color:var(--acc)} #lgModal input{width:100%;margin:8px 0}
+table.lg td{font-size:12px} table.lg .ba{white-space:pre-wrap;word-break:break-word;max-width:420px}
+table.lg details summary{cursor:pointer;color:var(--acc)}
+@media print{#lgUser,#lgModal{display:none!important}}`;document.head.appendChild(st);
+ const b=document.createElement('button');b.id='lgUser';b.type='button';const ref=document.getElementById('asBtn')||document.getElementById('btnNew');ref.parentNode.insertBefore(b,ref);lgPaintUser();})();
+function lgPaintUser(){const b=document.getElementById('lgUser');if(b){b.textContent='ผู้ใช้: '+(LG.user||'—');b.title='ชื่อ/อักษรย่อที่ใช้ใน Audit log · คลิกเพื่อเปลี่ยน';}}
+function lgAsk(change){if(document.getElementById('lgModal'))return;const m=document.createElement('div');m.id='lgModal';
+ m.innerHTML=`<div class="bx"><h3>${change?'เปลี่ยนผู้ใช้':'ระบุผู้ใช้ก่อนเริ่มงาน'}</h3><div class="muted">ชื่อหรืออักษรย่อนี้จะบันทึกใน Audit log ทุกรายการที่แก้ไข</div>
+ <input type="text" id="lgName" value="${esc(LG.user)}" placeholder="เช่น อลิสา / AP" maxlength="40"><div class="row"><button class="pri" id="lgOk">ตกลง</button>${change?'<button id="lgCancel">ยกเลิก</button>':''}</div><div class="bad" id="lgErr"></div></div>`;
+ document.body.appendChild(m);setTimeout(()=>{const x=document.getElementById('lgName');if(x)x.focus();},0);}
+function lgSetUser(v){v=String(v||'').trim();if(!v)return false;lgFlush();const old=LG.user;LG.user=v;if(old&&old!==v)lgAdd('ผู้ใช้','เปลี่ยนผู้ใช้',[{p:'ผู้ใช้',b:old,a:v}]);
+ const m=document.getElementById('lgModal');if(m)m.remove();lgPaintUser();if(tab==='log')renderLog();return true;}
+document.addEventListener('click',e=>{const t=e.target;
+ if(t.closest&&t.closest('#lgUser'))return lgAsk(true);
+ if(t.id==='lgOk'){if(!lgSetUser(document.getElementById('lgName').value))document.getElementById('lgErr').textContent='กรอกชื่อหรืออักษรย่อ';return;}
+ if(t.id==='lgCancel'){document.getElementById('lgModal').remove();return;}
+ if(t.id==='lgCSV')return lgCSV();
+ if(t.id==='lgClr'){LG.filter={sec:'',user:'',q:''};return renderLog();}});
+document.addEventListener('keydown',e=>{if(e.key==='Enter'&&e.target.id==='lgName'){e.preventDefault();document.getElementById('lgOk').click();}});
+/* ก่อนกดปุ่มที่เปลี่ยนงานหรือบันทึก ให้บันทึกการแก้ที่ค้างลง log ก่อน */
+document.addEventListener('pointerdown',e=>{if(e.target.closest&&e.target.closest('#btnNew,#btnSave,#asBtn,label.btn,#fOpen'))lgFlush();},true);
+document.addEventListener('click',e=>{if(e.target.closest&&e.target.closest('#btnSave')){lgFlush();lgAdd('ไฟล์งาน','ดาวน์โหลดไฟล์งาน (บันทึกงาน)',[]);}},true);
+/* ---------- แท็บ Audit log ---------- */
+function lgRows(){const f=LG.filter,q=f.q.trim().toLowerCase();return lgLog().filter(e=>(!f.sec||e.sec===f.sec)&&(!f.user||e.user===f.user)&&(!q||JSON.stringify([e.sum,e.ch]).toLowerCase().includes(q))).slice().reverse();}
+function renderLog(){const el=$('#t-log');if(!el)return;const L=lgLog(),v=lgVerify(L);const secs=[...new Set(L.map(e=>e.sec))],users=[...new Set(L.map(e=>e.user))];
+ el.innerHTML=`<h2>Audit log</h2>
+ <div class="box checks"><div class="${v.ok?'ok':'bad'}">${v.ok?`✓ log ต่อเนื่อง ${L.length} รายการ ไม่พบการแก้หรือลบ (ตรวจ hash SHA-256 ทุกรายการ)`:`✗ log ไม่ต่อเนื่องที่รายการ #${v.at}: ${esc(v.why)}`}</div>
+ <div class="muted">บันทึกอัตโนมัติทุกการแก้ไข (ค่าก่อน → หลัง) รวมการแก้ต่อเนื่องเป็นรายการเดียว · เก็บในไฟล์งาน .json · ผู้ใช้ปัจจุบัน: <b>${esc(LG.user||'—')}</b></div></div>
+ <div class="row"><select id="lgSec"><option value="">ทุกส่วน</option>${secs.map(s=>`<option${s===LG.filter.sec?' selected':''}>${esc(s)}</option>`).join('')}</select>
+ <select id="lgUsr"><option value="">ทุกผู้ใช้</option>${users.map(s=>`<option${s===LG.filter.user?' selected':''}>${esc(s)}</option>`).join('')}</select>
+ <input type="text" id="lgQ" value="${esc(LG.filter.q)}" placeholder="ค้นหา (รหัสบัญชี เลขที่ ADJ ข้อความ)" style="width:260px"><button id="lgClr">ล้างตัวกรอง</button><button id="lgCSV">ส่งออก CSV</button></div>
+ <div id="lgList"></div>`;lgList();}
+function lgList(){const o=$('#lgList');if(!o)return;const R=lgRows();
+ o.innerHTML=`<div class="muted">แสดง ${R.length} จาก ${lgLog().length} รายการ (ล่าสุดอยู่บน)</div><div class="scroll"><table class="t lg"><tr><th>#</th><th>เวลา</th><th>ผู้ทำ</th><th>ส่วน</th><th>รายการ</th><th>รายละเอียด (ก่อน → หลัง)</th></tr>
+ ${R.map(e=>`<tr><td>${e.seq}</td><td style="white-space:nowrap">${esc(new Date(e.t).toLocaleString('th-TH'))}</td><td>${esc(e.user)}</td><td>${esc(e.sec)}</td><td>${esc(e.sum)}</td>
+ <td>${e.ch.length?`<details><summary>${e.ch.length} ค่า</summary><table class="t"><tr><th>ค่า</th><th>ก่อน</th><th>หลัง</th></tr>${e.ch.slice(0,300).map(c=>`<tr><td>${esc(c.p)}</td><td class="ba">${esc(c.b)}</td><td class="ba">${esc(c.a)}</td></tr>`).join('')}${e.ch.length>300?`<tr><td colspan="3" class="muted">แสดง 300 จาก ${e.ch.length} ค่า ดูทั้งหมดใน CSV</td></tr>`:''}</table></details>`:''}</td></tr>`).join('')}</table></div>`;}
+function lgCSV(){const q=v=>{const t=String(v??'');return /[",\n\r]/.test(t)?'"'+t.replace(/"/g,'""')+'"':t;};const L=[['ลำดับ','เวลา','ผู้ทำ','ส่วน','รายการ','ค่า','ก่อน','หลัง','hash'].join(',')];
+ for(const e of lgLog()){const rows=e.ch.length?e.ch:[{p:'',b:'',a:''}];for(const c of rows)L.push([e.seq,new Date(e.t).toLocaleString('th-TH'),e.user,e.sec,e.sum,c.p,c.b,c.a,e.hash].map(q).join(','));}
+ const b=new Blob(['\ufeff'+L.join('\r\n')],{type:'text/csv;charset=utf-8'});const a=document.createElement('a');a.href=URL.createObjectURL(b);
+ a.download=`audit-log-${(S.entity.name||'งาน').replace(/[\\/:*?"<>|\s]+/g,'_')}-${yl('cur')}.csv`;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000);}
+document.addEventListener('change',e=>{const t=e.target;if(t.id==='lgSec'){LG.filter.sec=t.value;lgList();}if(t.id==='lgUsr'){LG.filter.user=t.value;lgList();}});
+document.addEventListener('input',e=>{if(e.target.id==='lgQ'){LG.filter.q=e.target.value;lgList();}});
+LG.sRef=S;LG.text=JSON.stringify(lgBody());LG.obj=JSON.parse(LG.text);setInterval(lgTick,1000);lgAsk(false);
+Object.assign(window.App,{LG,lgFlush,lgTick,lgVerify,lgSetUser,lgDiff,sha256,renderLog});
 </script>
 </body>
 </html>
