@@ -1175,5 +1175,56 @@ document.addEventListener('click',e=>{const t=e.target.closest('#spRecOk,#spDraw
  if(t.id==='spCSV')return spDownloadCSV(it);});
 Object.assign(window.App,{SP,spImport,spPop,spCfg,spDraw,spEval,spCSV,renderSamp,spRng});
 </script>
+<script>
+'use strict';
+/* =========================================================
+   Auto save — เขียนงานลงไฟล์ .json ในเครื่องที่ผู้ใช้เลือก (File System Access API: Chrome / Edge)
+   ไอคอนเมฆสีฟ้า: ทึบ = บันทึกล่าสุดแล้ว · โปร่งแสง = มีการแก้ที่ยังไม่บันทึก / ยังไม่ได้เลือกไฟล์
+   ไม่ส่งข้อมูลออกนอกเครื่อง
+   ========================================================= */
+const AS={handle:null,name:'',lastText:null,savedText:null,changedAt:0,saving:false,err:'',at:null,sRef:null,
+ ok:typeof window.showSaveFilePicker==='function'};
+const asText=()=>JSON.stringify(S);
+function asFileText(){const o=JSON.parse(JSON.stringify(S));o.savedAt=new Date().toISOString();return JSON.stringify(o,null,1);}
+function asName(){return `audit-project-${(S.entity.name||'งาน').replace(/[\\/:*?"<>|\s]+/g,'_')}-${yl('cur')}.json`;}
+(function asMount(){const st=document.createElement('style');st.textContent=`
+#asBtn{display:inline-flex;align-items:center;gap:6px;background:transparent!important;border:0!important;color:#dbe7f3!important;padding:2px 6px;cursor:pointer;font-size:12px}
+#asBtn svg{width:30px;height:22px}
+#asBtn path{fill:#4dabf7;stroke:#d0ebff;stroke-width:1.2}
+#asBtn.saved svg{opacity:1} #asBtn.pending svg{opacity:.35} #asBtn.saving svg{opacity:.6}
+#asBtn.err path{stroke:#ff8787;stroke-width:2}
+#asBtn.na svg{opacity:.35} #asBtn.na path{fill:#adb5bd}
+@media print{#asBtn{display:none}}`;document.head.appendChild(st);
+ const b=document.createElement('button');b.id='asBtn';b.type='button';
+ b.innerHTML='<svg viewBox="0 0 32 22" aria-hidden="true"><path d="M8.5 20.5h16a6 6 0 0 0 .9-11.93A8 8 0 0 0 10.1 6.3 6.6 6.6 0 0 0 8.5 20.5z"/></svg><span id="asTxt"></span>';
+ const ref=document.getElementById('btnNew');ref.parentNode.insertBefore(b,ref);})();
+function asPaint(){const b=document.getElementById('asBtn');if(!b)return;const t=document.getElementById('asTxt');let cls,tip,txt;
+ const pending=AS.lastText!==AS.savedText;
+ if(!AS.ok){cls='na';txt='Auto save ใช้ไม่ได้';tip='เบราว์เซอร์นี้ไม่รองรับการเขียนไฟล์อัตโนมัติ (ใช้ Chrome หรือ Edge) ใช้ปุ่ม "บันทึกงาน" แทน';}
+ else if(AS.err){cls='pending err';txt='บันทึกไม่สำเร็จ';tip=AS.err+' — คลิกเพื่อเลือกไฟล์ใหม่';}
+ else if(!AS.handle){cls='pending';txt='ยังไม่ได้ตั้ง Auto save';tip='คลิกเพื่อเลือกไฟล์ .json สำหรับบันทึกอัตโนมัติ';}
+ else if(AS.saving){cls='saving';txt='กำลังบันทึก…';tip='กำลังเขียน '+AS.name;}
+ else if(pending){cls='pending';txt='ยังไม่บันทึก';tip='มีการแก้ไขที่ยังไม่บันทึก จะบันทึกลง '+AS.name+' อัตโนมัติ';}
+ else{cls='saved';txt='บันทึกแล้ว '+(AS.at?AS.at.toLocaleTimeString('th-TH',{hour:'2-digit',minute:'2-digit',second:'2-digit'}):'');tip='บันทึกอัตโนมัติลง '+AS.name+' แล้ว · คลิกเพื่อบันทึกทันที';}
+ b.className=cls;b.title=tip;b.setAttribute('aria-label','Auto save: '+tip);t.textContent=txt;}
+async function asWrite(){if(!AS.handle||AS.saving)return;const snap=AS.lastText;AS.saving=true;asPaint();
+ try{const w=await AS.handle.createWritable();await w.write(asFileText());await w.close();AS.savedText=snap;AS.at=new Date();AS.err='';
+  if(asText()===snap)dirty=false;}
+ catch(e){AS.err='เขียนไฟล์ไม่ได้: '+(e&&e.message||e);}
+ AS.saving=false;asPaint();}
+async function asPick(){if(!AS.ok){alert('เบราว์เซอร์นี้ไม่รองรับ Auto save ใช้ Chrome หรือ Edge หรือใช้ปุ่ม "บันทึกงาน"');return;}
+ try{const h=await window.showSaveFilePicker({suggestedName:asName(),types:[{description:'ไฟล์งาน Audit Project',accept:{'application/json':['.json']}}]});
+  AS.handle=h;AS.name=h.name||asName();AS.err='';AS.sRef=S;AS.lastText=asText();AS.savedText=null;await asWrite();}
+ catch(e){if(e&&e.name==='AbortError')return;AS.err='เลือกไฟล์ไม่ได้: '+(e&&e.message||e);asPaint();}}
+document.addEventListener('click',e=>{if(!e.target.closest('#asBtn'))return;if(!AS.handle||AS.err)return asPick();AS.lastText=asText();asWrite();});
+/* ตรวจการเปลี่ยนแปลงทุก 1 วินาที บันทึกเมื่อหยุดแก้ 1.5 วินาที */
+setInterval(()=>{
+ if(AS.sRef&&AS.sRef!==S){AS.handle=null;AS.name='';AS.err='';AS.savedText=null;}   // งานใหม่ / เปิดงานอื่น: เลิกผูกไฟล์เดิม กันเขียนทับ
+ AS.sRef=S;const t=asText();if(t!==AS.lastText){AS.lastText=t;AS.changedAt=Date.now();}
+ if(AS.handle&&!AS.err&&!AS.saving&&AS.lastText!==AS.savedText&&Date.now()-AS.changedAt>=1500)asWrite();
+ asPaint();},1000);
+AS.sRef=S;AS.lastText=asText();asPaint();
+Object.assign(window.App,{AS,asWrite,asPick});
+</script>
 </body>
 </html>
